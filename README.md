@@ -78,7 +78,3 @@ An event's left / center / right percentages are computed from the articles it c
 ## Built with
 
 Python (`feedparser`, `trafilatura`, `sentence-transformers`, `hdbscan`, scikit-learn), an LLM (`openai/gpt-oss-20b`), Supabase (Postgres), and a React + Vite frontend.
-
-## License
-
-Not specified yet. Add a `LICENSE` file before making this repository public.
