@@ -2,12 +2,11 @@ import logging
 import sys
 import json
 import time
-import openai
-import os
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from backend.app.db.supabase_client import get_all_events, get_articles_with_source_bias, upsert_event_summary
 from backend.app.ingestion.sources import SOURCES
+from backend.app.llm import LLM_EXTRA_BODY, LLM_MODEL, openai_client
 
 load_dotenv()
 
@@ -19,13 +18,6 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("bias-scope.summary")
-
-# LLM Configuration
-GROQ_MODEL = "openai/gpt-oss-20b"
-openai_client = openai.OpenAI(
-    api_key=os.getenv("NVIDIA_API_KEY"),
-    base_url="https://integrate.api.nvidia.com/v1",
-)
 
 # Bias thresholds
 LEFT_MAX = -3.5
@@ -183,11 +175,12 @@ Each `bullets` field must be an array of strings. Do not include headlines, arti
 
     try:
         response = openai_client.chat.completions.create(
-            model=GROQ_MODEL,
+            model=LLM_MODEL,
             messages=messages,
             max_completion_tokens=4096,
             temperature=0.2,
-            response_format={"type": "json_object"}
+            response_format={"type": "json_object"},
+            extra_body=LLM_EXTRA_BODY
         )
         time.sleep(3)  # Rate limit
 
@@ -282,3 +275,7 @@ if __name__ == "__main__":
                 result.get('events_processed', 0), 
                 result.get('events_with_articles', 0),
                 result.get('summaries_created', 0))
+
+    if not result.get('summaries_created'):
+        logger.error("No summaries were created (model: %s). Failing the run.", LLM_MODEL)
+        sys.exit(1)

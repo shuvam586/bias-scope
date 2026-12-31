@@ -1,8 +1,6 @@
-import os
 import re
 import time
 import json
-import openai
 import hdbscan
 import numpy as np
 import pandas as pd
@@ -13,6 +11,7 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, HttpUrl
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
+from backend.app.llm import LLM_EXTRA_BODY, LLM_MODEL, openai_client
 
 load_dotenv()
 
@@ -54,7 +53,6 @@ class ClaimSentence(BaseModel):
 
 
 MODEL_NAME = "all-MiniLM-L6-v2"
-GROQ_MODEL = "openai/gpt-oss-20b"
 
 HDBSCAN_MIN_CLUSTER_SIZE = 2
 HDBSCAN_MIN_SAMPLES = 1
@@ -67,10 +65,6 @@ TIME_DECAY_DAYS = 30
 MAX_CLUSTERS = 50
 
 clust_model = SentenceTransformer(MODEL_NAME)
-openai_client = openai.OpenAI(
-    api_key=os.getenv("NVIDIA_API_KEY"),
-    base_url="https://integrate.api.nvidia.com/v1",
-)
 
 
 def generate_heading(titles: list[str]) -> str:
@@ -104,10 +98,11 @@ def generate_heading(titles: list[str]) -> str:
     ]
 
     response = openai_client.chat.completions.create(
-        model=GROQ_MODEL,
+        model=LLM_MODEL,
         messages=messages,
         max_completion_tokens=512,
-        temperature=0.2
+        temperature=0.2,
+        extra_body=LLM_EXTRA_BODY
     )
 
     time.sleep(3)  # Rate limit: wait 3s between LLM API calls
@@ -185,11 +180,12 @@ def validate_and_canonicalize_claims(sentences: list[str]) -> dict | None:
     ]
 
     response = openai_client.chat.completions.create(
-        model=GROQ_MODEL,
+        model=LLM_MODEL,
         messages=messages,
         max_completion_tokens=512,
         temperature=0.1,
-        response_format={"type": "json_object"}
+        response_format={"type": "json_object"},
+        extra_body=LLM_EXTRA_BODY
     )
 
     # print("msg er pore troll")
