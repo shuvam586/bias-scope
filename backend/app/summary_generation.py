@@ -1,12 +1,12 @@
 import logging
 import sys
 import json
-import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 from backend.app.db.supabase_client import get_all_events, get_articles_with_source_bias, upsert_event_summary
 from backend.app.ingestion.sources import SOURCES
-from backend.app.llm import LLM_EXTRA_BODY, LLM_MODEL, openai_client
+from backend.app.llm import LLM_MODEL, LLM_WORKERS, chat_completion
 
 load_dotenv()
 
@@ -174,24 +174,20 @@ Each `bullets` field must be an array of strings. Do not include headlines, arti
     ]
 
     try:
-        response = openai_client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=messages,
+        content = chat_completion(
+            messages,
             max_completion_tokens=4096,
             temperature=0.2,
             response_format={"type": "json_object"},
-            extra_body=LLM_EXTRA_BODY
         )
-        time.sleep(3)  # Rate limit
-
-        
-        logger.info("Total tokens (event %s): %d", event_id[:8], response.usage.total_tokens)
-        
-        result = json.loads(response.choices[0].message.content.strip())
+        result = json.loads(content)
         
         summaries = {}
         for division in ["left", "center", "right"]:
-            bullets = result.get(division, {}).get("bullets", [])
+            # Rule 12 asks for an empty array, so a division itself may come back as [].
+            bullets = (result.get(division) or {}).get("bullets") or []
+            if not isinstance(bullets, list):
+                raise ValueError(f"bullets for {division} is not a list")
             summaries[division] = "\n".join(f"• {b}" for b in bullets) if bullets else None
         
         return summaries
@@ -216,41 +212,53 @@ def main() -> dict:
     total_events_with_articles = 0
     total_summaries_created = 0
 
-    for event in events:
-        event_id = event["id"]
-        event_title = event.get("title", "Untitled Event")
-        
-        # Get articles with source bias
-        articles = get_articles_with_source_bias(event_id)
-        
-        if not articles:
-            logger.debug("Event %s | no articles", event_id[:8])
-            continue
+    # Only LLM calls run in workers; the shared Supabase client stays on this thread.
+    with ThreadPoolExecutor(max_workers=LLM_WORKERS) as executor:
+        futures = {}
+        for event in events:
+            event_id = event["id"]
+            event_title = event.get("title") or "Untitled Event"
 
-        total_events_with_articles += 1
-        
-        # Generate summaries for this event
-        logger.info("Processing event %s | title: %s | articles=%d", 
-                    event_id[:8], event_title[:60], len(articles))
-        
-        summaries = generate_event_summary(event_id, event_title, articles)
-        
-        # Save to database
-        left_summary = summaries.get("left")
-        center_summary = summaries.get("center")
-        right_summary = summaries.get("right")
-        
-        upsert_event_summary(event_id, left_summary, center_summary, right_summary)
-        
-        if any([left_summary, center_summary, right_summary]):
-            total_summaries_created += 1
-            logger.info("Event %s | summaries saved (left=%s, center=%s, right=%s)",
-                        event_id[:8], 
-                        "yes" if left_summary else "no",
-                        "yes" if center_summary else "no",
-                        "yes" if right_summary else "no")
-        
-        total_events_processed += 1
+            # Get articles with source bias
+            try:
+                articles = get_articles_with_source_bias(event_id)
+            except Exception as e:
+                logger.error("Fetching articles failed for event %s: %s", event_id[:8], e)
+                continue
+
+            if not articles:
+                logger.debug("Event %s | no articles", event_id[:8])
+                continue
+
+            total_events_with_articles += 1
+
+            logger.info("Processing event %s | title: %s | articles=%d", 
+                        event_id[:8], event_title[:60], len(articles))
+            future = executor.submit(generate_event_summary, event_id, event_title, articles)
+            futures[future] = event_id
+
+        # Save each summary as it completes
+        for future in as_completed(futures):
+            event_id = futures[future]
+            try:
+                summaries = future.result()
+                left_summary = summaries.get("left")
+                center_summary = summaries.get("center")
+                right_summary = summaries.get("right")
+                upsert_event_summary(event_id, left_summary, center_summary, right_summary)
+            except Exception as e:
+                logger.error("Summary failed for event %s: %s", event_id[:8], e)
+                continue
+
+            if any([left_summary, center_summary, right_summary]):
+                total_summaries_created += 1
+                logger.info("Event %s | summaries saved (left=%s, center=%s, right=%s)",
+                            event_id[:8], 
+                            "yes" if left_summary else "no",
+                            "yes" if center_summary else "no",
+                            "yes" if right_summary else "no")
+
+            total_events_processed += 1
 
     # Final summary
     total_duration = (datetime.now(timezone.utc) - run_started).total_seconds()
