@@ -16,9 +16,15 @@ on:
           - summary_generation
         default: all
 
+# Scheduled and manual runs write to the same database, so they must not overlap.
+concurrency:
+  group: update-news
+  cancel-in-progress: false
+
 jobs:
   update-news:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -28,15 +34,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-          cache: "pip"
-          cache-dependency-path: |
-            backend/requirements.txt
-            ml/requirements.txt
+
+      # Not setup-python's own pip cache: its prefix fallback would restore the
+      # old ~3 GB CUDA cache and save it again under the new key.
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-cpu-${{ runner.os }}-py3.13-${{ hashFiles('backend/requirements.txt', 'ml/requirements.txt', '.github/workflows/update-news.yml') }}
 
       - name: Install dependencies
         run: |
-          pip install -r backend/requirements.txt
-          pip install -r ml/requirements.txt
+          # CPU-only torch first, so sentence-transformers does not pull the CUDA build.
+          # --no-deps: torch's own dependencies come from PyPI in the next command.
+          pip install --no-deps torch==2.16.0+cpu --index-url https://download.pytorch.org/whl/cpu
+          pip install -r backend/requirements.txt -r ml/requirements.txt
 
       - name: Cache Hugging Face model
         if: github.event_name == 'schedule' || inputs.job == 'all' || inputs.job == 'article_pipeline'

@@ -1,17 +1,17 @@
 import re
-import time
 import json
 import hdbscan
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from uuid import uuid4
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from dotenv import load_dotenv
 from pydantic import BaseModel, HttpUrl
 from sentence_transformers import SentenceTransformer
 from sklearn.metrics.pairwise import cosine_similarity
-from backend.app.llm import LLM_EXTRA_BODY, LLM_MODEL, openai_client
+from backend.app.llm import LLM_WORKERS, chat_completion
 
 load_dotenv()
 
@@ -64,6 +64,8 @@ TIME_DECAY_DAYS = 30
 
 MAX_CLUSTERS = 50
 
+ENCODE_BATCH_SIZE = 64
+
 clust_model = SentenceTransformer(MODEL_NAME)
 
 
@@ -97,19 +99,11 @@ def generate_heading(titles: list[str]) -> str:
         }
     ]
 
-    response = openai_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=messages,
+    result = chat_completion(
+        messages,
         max_completion_tokens=512,
-        temperature=0.2,
-        extra_body=LLM_EXTRA_BODY
+        temperature=0.2
     )
-
-    time.sleep(3)  # Rate limit: wait 3s between LLM API calls
-
-    print("Total tokens:", response.usage.total_tokens)
-
-    result = response.choices[0].message.content.strip()
 
     # Take only the first line, remove any leading dash/bullet
     # result = result.split('\n')[0].lstrip('- ').strip()
@@ -179,24 +173,14 @@ def validate_and_canonicalize_claims(sentences: list[str]) -> dict | None:
         }
     ]
 
-    response = openai_client.chat.completions.create(
-        model=LLM_MODEL,
-        messages=messages,
+    result = chat_completion(
+        messages,
         max_completion_tokens=512,
         temperature=0.1,
-        response_format={"type": "json_object"},
-        extra_body=LLM_EXTRA_BODY
+        response_format={"type": "json_object"}
     )
 
-    # print("msg er pore troll")
-
-    time.sleep(3)  # Rate limit
-
-    print("Total tokens (claim validation):", response.usage.total_tokens)
-
-    import json
-    result = json.loads(response.choices[0].message.content.strip())
-    return result
+    return json.loads(result)
 
 
 def clean_text(text):
@@ -270,18 +254,10 @@ def cluster_articles(articles: list[Article]) -> dict:
             "events": []
         }
 
-    article_embeddings = []
-
-    for _, row in df.iterrows():
-        embedding = clust_model.encode(
-            row["title"],
-            show_progress_bar=False
-        )
-
-        article_embeddings.append(embedding)
-
-    article_embeddings = np.array(
-        article_embeddings
+    article_embeddings = clust_model.encode(
+        df["title"].tolist(),
+        batch_size=ENCODE_BATCH_SIZE,
+        show_progress_bar=False
     )
 
     semantic_similarity = cosine_similarity(
@@ -298,19 +274,18 @@ def cluster_articles(articles: list[Article]) -> dict:
         )
     )
 
+    # Row by row, so the only n x n array is the result
     for i in range(number_of_articles):
-        for j in range(number_of_articles):
+        days_difference = np.abs(
+            (dates[i] - dates)
+            .astype("timedelta64[D]")
+            .astype(int)
+        )
 
-            days_difference = abs(
-                (dates[i] - dates[j])
-                .astype("timedelta64[D]")
-                .astype(int)
-            )
-
-            temporal_similarity[i][j] = np.exp(
-                -days_difference /
-                TIME_DECAY_DAYS
-            )
+        temporal_similarity[i] = np.exp(
+            -days_difference /
+            TIME_DECAY_DAYS
+        )
 
     combined_similarity = (
         SEMANTIC_WEIGHT * semantic_similarity
@@ -392,38 +367,25 @@ def cluster_articles(articles: list[Article]) -> dict:
     df["cluster_number"] = df["cluster_number"].map(cluster_remap)
 
     # Generate synthesized headings only for retained clusters
-    cluster_names = {}
+    def name_cluster(cluster_number):
+        cluster_titles = df.loc[
+            df["cluster_number"] == cluster_number,
+            "title"
+        ].tolist()
 
-    for cluster_number in sorted(
-        df["cluster_number"].unique()
-    ):
-
-        cluster_indices = (
-            df.index[
-                df["cluster_number"]
-                == cluster_number
-            ].tolist()
-        )
-
-        # Collect all titles in this cluster
-        cluster_titles = df.loc[cluster_indices, "title"].tolist()
-
-        # Generate synthesized headline using the LLM
         try:
-            generated_title = generate_heading(cluster_titles)
+            return generate_heading(cluster_titles)
         except Exception as e:
             print(f"Warning: Failed to generate heading for cluster {cluster_number}: {e}")
             # Fallback: use the first title
-            generated_title = cluster_titles[0] if cluster_titles else "Untitled Event"
+            return cluster_titles[0] if cluster_titles else "Untitled Event"
 
-        cluster_names[
-            cluster_number
-        ] = generated_title
+    cluster_numbers = sorted(df["cluster_number"].unique())
 
-    df["cluster_name"] = (
-        df["cluster_number"]
-        .map(cluster_names)
-    )
+    with ThreadPoolExecutor(LLM_WORKERS) as pool:
+        cluster_names = dict(
+            zip(cluster_numbers, pool.map(name_cluster, cluster_numbers))
+        )
 
     event_ids = {
         cluster_number: str(uuid4())
@@ -450,6 +412,8 @@ def cluster_articles(articles: list[Article]) -> dict:
             )
         )
 
+        print("Event:", event_id, cluster_names[cluster_number])
+
     processed_articles = []
 
     for _, row in df.iterrows():
@@ -470,23 +434,6 @@ def cluster_articles(articles: list[Article]) -> dict:
                 cluster=event_id
             )
         )
-
-        print(
-            "Title:",
-            row["title"]
-        )
-
-        print(
-            "Event ID:",
-            event_id
-        )
-
-        print(
-            "Event:",
-            row["cluster_name"]
-        )
-
-        print()
 
     return {
         "articles": processed_articles,
@@ -525,11 +472,11 @@ def cluster_claims(claim_sentences: list[ClaimSentence]) -> dict:
         return {"claims": [], "claim_sentences": []}
 
     # Generate embeddings for all claim sentences
-    embeddings = []
-    for _, row in df.iterrows():
-        emb = clust_model.encode(row["text"], show_progress_bar=False)
-        embeddings.append(emb)
-    embeddings = np.array(embeddings)
+    embeddings = clust_model.encode(
+        df["text"].tolist(),
+        batch_size=ENCODE_BATCH_SIZE,
+        show_progress_bar=False
+    )
 
     # Semantic similarity only (no temporal component for claims)
     semantic_similarity = cosine_similarity(embeddings)
